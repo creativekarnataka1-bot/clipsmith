@@ -51,8 +51,11 @@ jobs:
               https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/latest/download/bgutil-ytdlp-pot-provider.zip || true
 
             ok=0
-            valid_video() { ffmpeg -i "$1" 2>&1 | grep -q 'Video:'; }
-            has_audio() { ffmpeg -i "$1" 2>&1 | grep -q 'Audio:'; }
+            # NOTE: must not pipeline straight into grep -q: under `pipefail`
+            # `ffmpeg -i` (exit 1, no output file) would always fail the
+            # pipeline even when the pattern matched. Buffer to a file instead.
+            valid_video() { ffmpeg -hide_banner -i "$1" > .fv.log 2>&1 || true; grep -q 'Video:' .fv.log; }
+            has_audio() { ffmpeg -hide_banner -i "$1" > .fa.log 2>&1 || true; grep -q 'Audio:' .fa.log; }
             mux() {
               ffmpeg -y -loglevel error -i "$1" -i "$2" -c copy "$3" 2>/dev/null \
                 || ffmpeg -y -loglevel error -i "$1" -i "$2" -c:v copy -c:a aac -b:a 128k "$3"
@@ -425,17 +428,21 @@ jobs:
                 curl -s -x socks5h://127.0.0.1:40000 -o /dev/null -w 'warp youtube=%{http_code}\n' -m 15 https://www.youtube.com/ || true
                 start_provider
                 for args in \
-                            "--extractor-args youtube:player_client=mweb,tv,web_safari" \
-                            "--extractor-args youtube:player_client=android" \
-                            ""; do
+                            "" \
+                            "--extractor-args youtube:player_client=mweb,tv,web_safari"; do
                   echo "=== warp yt-dlp: ${args:-default} ==="
+                  rc=0
                   # shellcheck disable=SC2086
-                  if timeout 420 yt-dlp --proxy socks5h://127.0.0.1:40000 \
-                       --js-runtimes node --no-progress --newline --retries 2 \
+                  timeout 600 yt-dlp --proxy socks5h://127.0.0.1:40000 \
+                       --js-runtimes node --no-progress --newline --retries 3 \
                        -f 'bv*[height<=720]+ba/b[height<=720]' \
                        --merge-output-format mp4 \
-                       -o 'source.%(ext)s' $args "$VIDEO_URL"; then
-                    if valid_video source.mp4; then ok=1; break; fi
+                       -o 'source.%(ext)s' $args "$VIDEO_URL" || rc=$?
+                  echo "yt-dlp exit=$rc; $(ls -la source.mp4 2>&1 | head -1)"
+                  if [ "$rc" = 0 ] && valid_video source.mp4; then ok=1; break; fi
+                  if [ -f source.mp4 ] && [ "$(stat -c%s source.mp4)" -gt 10485760 ]; then
+                    echo "keeping source.mp4 for artifact push (will inspect offline)"
+                  else
                     rm -f source.mp4
                   fi
                 done
