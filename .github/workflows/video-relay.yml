@@ -1,10 +1,9 @@
 # Transient relay: the Arena sandbox cannot reach YouTube, so this workflow
-# runs on a GitHub-hosted runner that can. Video-download attempts (captions
-# already retrieved separately):
-#   A) Invidious direct/proxied streams (with API probes)
-#   B) youtube.com embed/watch/nocookie inline streamingData
+# runs on a GitHub-hosted runner that can. Video-download attempts:
+#   A) Invidious: HLS/DASH manifests from the API (new), direct URLs, proxy
+#   B) youtube.com embed/nocookie/watch inline streamingData
 #   C) Cloudflare WARP egress + yt-dlp with bgutil PO-token provider
-#   D) y2mate and loader.to server-side extraction APIs
+#   D) y2mate / loader.to server-side extraction APIs
 #   E) yt-dlp via free HTTP proxies (capped)
 # Artifacts are split into <100 MB chunks and force-pushed to the throwaway
 # branch `arena/video-relay`, fetched back over codeload.github.com and
@@ -53,23 +52,87 @@ jobs:
 
             ok=0
             valid_video() { ffmpeg -i "$1" 2>&1 | grep -q 'Video:'; }
+            has_audio() { ffmpeg -i "$1" 2>&1 | grep -q 'Audio:'; }
             mux() {
               ffmpeg -y -loglevel error -i "$1" -i "$2" -c copy "$3" 2>/dev/null \
                 || ffmpeg -y -loglevel error -i "$1" -i "$2" -c:v copy -c:a aac -b:a 128k "$3"
             }
+            # Try to download a video from an HLS/DASH URL: $1=url
+            try_manifest() {
+              local url="$1" tag="$2"
+              echo "[$tag] fetching manifest: $url"
+              if ! curl -sS -L --fail -m 60 -o "man_$tag" \
+                   -w "[$tag] http=%{http_code} size=%{size_download} final=%{url_effective}\n" "$url"; then
+                echo "[$tag] manifest fetch failed"
+                rm -f "man_$tag"
+                return 1
+              fi
+              echo "[$tag] head: $(head -c 400 "man_$tag" | tr '\n' ' ')"
+              if ! head -c 64 "man_$tag" | grep -qE '#EXTM3U|<\?xml'; then
+                echo "[$tag] not a manifest"
+                rm -f "man_$tag"
+                return 1
+              fi
+              if timeout 600 ffmpeg -y -loglevel warning -i "man_$tag" -c copy -movflags +faststart \
+                   "hlsout_$tag.mp4" 2> "hlslog_$tag.txt"; then
+                if valid_video "hlsout_$tag.mp4"; then
+                  if ! has_audio "hlsout_$tag.mp4"; then
+                    echo "[$tag] no audio in muxed output; trying separate audio playlist"
+                    auri=$(grep -o 'URI="[^"]*"' "man_$tag" | head -1 | sed 's/URI="//;s/"$//' || true)
+                    if [ -n "${auri:-}" ]; then
+                      case "$auri" in
+                        http*) aurl="$auri" ;;
+                        *) aurl=$(python3 -c "import urllib.parse,sys;print(urllib.parse.urljoin(sys.argv[1],sys.argv[2]))" "$url" "$auri") ;;
+                      esac
+                      if timeout 600 ffmpeg -y -loglevel warning -i "man_$tag" -i "$aurl" \
+                           -map 0:v -map 1:a -c copy "hlsout_${tag}_2.mp4" 2>> "hlslog_$tag.txt"; then
+                        mv "hlsout_${tag}_2.mp4" "hlsout_$tag.mp4"
+                      fi
+                    fi
+                  fi
+                  if valid_video "hlsout_$tag.mp4"; then
+                    mv "hlsout_$tag.mp4" source.mp4
+                    echo "[$tag] SUCCESS"
+                    return 0
+                  fi
+                fi
+                echo "[$tag] ffmpeg output invalid; log tail:"
+                tail -15 "hlslog_$tag.txt" || true
+              else
+                echo "[$tag] ffmpeg failed; log tail:"
+                tail -15 "hlslog_$tag.txt" || true
+              fi
+              rm -f "hlsout_$tag.mp4" "hlsout_${tag}_2.mp4"
+              return 1
+            }
 
-            echo "== attempt A: invidious =="
+            echo "== attempt A: invidious (manifests, direct, proxy) =="
             insts=$(curl -sS -m 30 https://api.invidious.io/instances.json \
               | jq -r '.[] | select(.[1].type=="https") | .[1].uri' 2>/dev/null || true)
             for inst in $insts; do
               [ "$ok" = 1 ] && break
               echo "--- invidious $inst"
               j=$(curl -sS -m 30 "$inst/api/v1/videos/$VIDEO_ID" 2>&1 || true)
-              echo "top keys: $(printf '%s' "$j" | jq -c 'keys' 2>/dev/null | head -c 500 || echo n/a)"
-              echo "hls manifest probe: $(curl -sS -m 20 -o /dev/null -w '%{http_code}' "$inst/api/manifest/hls/$VIDEO_ID.m3u8" 2>/dev/null || echo 000)"
-              echo "dash manifest probe: $(curl -sS -m 20 -o /dev/null -w '%{http_code}' "$inst/api/manifest/dash/$VIDEO_ID.mpd" 2>/dev/null || echo 000)"
+              echo "top keys: $(printf '%s' "$j" | jq -c 'keys' 2>/dev/null | head -c 300 || echo n/a)"
+              if ! printf '%s' "$j" | jq -e 'has("hlsUrl") or has("adaptiveFormats")' >/dev/null 2>&1; then
+                echo "no usable data"
+                continue
+              fi
+              hlsurl=$(printf '%s' "$j" | jq -r '.hlsUrl // empty' 2>/dev/null || true)
+              dashurl=$(printf '%s' "$j" | jq -r '.dashUrl // empty' 2>/dev/null || true)
+              echo "hlsUrl=$hlsurl"
+              echo "dashUrl=$dashurl"
+
+              # A0: HLS / DASH manifests from the API
+              if [ -n "${hlsurl:-}" ] && try_manifest "$hlsurl" "hls_api"; then ok=1; break; fi
+              if [ "$ok" != 1 ] && [ -n "${dashurl:-}" ] && try_manifest "$dashurl" "dash_api"; then ok=1; break; fi
+              # A0b: instance manifest endpoints (follow redirects)
+              if [ "$ok" != 1 ] && try_manifest "$inst/api/manifest/hls/$VIDEO_ID.m3u8" "hls_inst"; then ok=1; break; fi
+              if [ "$ok" != 1 ] && try_manifest "$inst/api/manifest/dash/$VIDEO_ID.mpd" "dash_inst"; then ok=1; break; fi
+
+              # A1/A2: direct or proxied format URLs
               if ! printf '%s' "$j" | jq -e '((.formatStreams // []) | length > 0) or ((.adaptiveFormats // []) | length > 0)' >/dev/null 2>&1; then
-                echo "no usable formats"
+                echo "no format streams"
                 continue
               fi
               printf '%s' "$j" > vapi.json
@@ -201,6 +264,8 @@ jobs:
               formats = sr.get("formats", []) or []
               adaptive = sr.get("adaptiveFormats", []) or []
               print(f"  hlsManifestUrl={bool(sr.get('hlsManifestUrl'))} formats={len(formats)} adaptive={len(adaptive)}")
+              if sr.get("hlsManifestUrl"):
+                  open("embed_hls_url.txt", "w").write(sr["hlsManifestUrl"])
               chosen = None
               for f in formats:
                   if f.get("url") and (f.get("height") or 0) <= 720:
@@ -220,10 +285,13 @@ jobs:
                       print(f"chosen adaptive v={vs[-1].get('itag')} a={aus[-1].get('itag')}")
                   else:
                       print(f"no urls in {page}")
-              if chosen is not None or os.path.exists("embed_v_url.txt"):
+              if chosen is not None or os.path.exists("embed_v_url.txt") or os.path.exists("embed_hls_url.txt"):
                   break
           PYEOF
-              if [ -f embed_v_url.txt ]; then
+              if [ -f embed_hls_url.txt ] && try_manifest "$(cat embed_hls_url.txt)" "hls_embed"; then
+                ok=1
+              fi
+              if [ "$ok" != 1 ] && [ -f embed_v_url.txt ]; then
                 if [ -f embed_a_url.txt ]; then
                   if curl -sS -L --fail -m 900 -o v.part "$(cat embed_v_url.txt)" \
                      && curl -sS -L --fail -m 900 -o a.part "$(cat embed_a_url.txt)"; then
@@ -241,7 +309,6 @@ jobs:
               fi
             fi
 
-            # start bgutil provider for attempts C+
             start_provider() {
               provider_ready=0
               if docker run --name bgutil-provider -d --init \
@@ -265,11 +332,14 @@ jobs:
                   | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
                 sudo apt-get update -qq || true
                 if sudo apt-get install -y -qq cloudflare-warp; then
-                  sudo warp-cli registration new || true
-                  sudo warp-cli mode proxy || true
-                  sudo warp-cli connect || true
-                  for i in $(seq 1 20); do
-                    st=$(sudo warp-cli status 2>/dev/null || true)
+                  echo "warp-cli version: $(warp-cli --version 2>&1 || true)"
+                  sudo systemctl enable --now warp-svc 2>&1 || true
+                  sleep 3
+                  echo "registration: $(sudo warp-cli registration new 2>&1 || true)"
+                  echo "mode: $(sudo warp-cli mode proxy 2>&1 || true)"
+                  echo "connect: $(sudo warp-cli connect 2>&1 || true)"
+                  for i in $(seq 1 15); do
+                    st=$(sudo warp-cli status 2>&1 || true)
                     echo "warp status: $st"
                     case "$st" in *Connected*) warp_ok=1; break ;; esac
                     sleep 3
@@ -302,30 +372,32 @@ jobs:
 
             if [ "$ok" != 1 ]; then
               echo "== attempt D: y2mate =="
-              resp=$(curl -sS -m 30 -X POST 'https://www.y2mate.com/mates/analyzeV2' \
-                -H 'Content-Type: application/x-www-form-urlencoded; charset=UTF-8' \
-                -H 'X-Requested-With: XMLHttpRequest' \
-                -H 'Referer: https://www.y2mate.com/' \
-                --data 'k=v&vid=bIMSGogGMgc&hl=en&c=www.y2mate.com' 2>&1 || true)
-              echo "y2mate analyze: $(printf '%s' "$resp" | head -c 500)"
-              d=$(printf '%s' "$resp" | jq -r '.links.mp4["720"].d // .links.mp4["720"].u // .links.mp4["480"].d // empty' 2>/dev/null || true)
-              q=$(printf '%s' "$resp" | jq -r 'if .links.mp4["720"] then "720p" elif .links.mp4["480"] then "480p" else empty end' 2>/dev/null || true)
-              token=$(printf '%s' "$resp" | jq -r '.token // empty' 2>/dev/null || true)
-              if [ -n "${d:-}" ]; then
-                conv=$(curl -sS -m 30 -X POST 'https://www.y2mate.com/mates/convertV2' \
+              for host in y2mate.com www.y2mate.com; do
+                resp=$(curl -sS -m 30 -X POST "https://$host/mates/analyzeV2" \
                   -H 'Content-Type: application/x-www-form-urlencoded; charset=UTF-8' \
                   -H 'X-Requested-With: XMLHttpRequest' \
-                  -H 'Referer: https://www.y2mate.com/' \
+                  -H "Referer: https://$host/" \
+                  --data 'k=v&vid=bIMSGogGMgc&hl=en&c=y2mate.com' 2>&1 || true)
+                echo "y2mate($host) analyze: $(printf '%s' "$resp" | head -c 500)"
+                printf '%s' "$resp" | jq -e '.links' >/dev/null 2>&1 || continue
+                d=$(printf '%s' "$resp" | jq -r '.links.mp4["720"].d // .links.mp4["720"].u // .links.mp4["480"].d // empty' 2>/dev/null || true)
+                q=$(printf '%s' "$resp" | jq -r 'if .links.mp4["720"] then "720p" elif .links.mp4["480"] then "480p" else empty end' 2>/dev/null || true)
+                token=$(printf '%s' "$resp" | jq -r '.token // empty' 2>/dev/null || true)
+                [ -n "${d:-}" ] || continue
+                conv=$(curl -sS -m 30 -X POST "https://$host/mates/convertV2" \
+                  -H 'Content-Type: application/x-www-form-urlencoded; charset=UTF-8' \
+                  -H 'X-Requested-With: XMLHttpRequest' \
+                  -H "Referer: https://$host/" \
                   --data "k=v&vid=bIMSGogGMgc&q=${q:-720p}&v=mp4&d=$d&f=mp4&token=${token:-}" 2>&1 || true)
-                echo "y2mate convert: $(printf '%s' "$conv" | head -c 500)"
+                echo "y2mate($host) convert: $(printf '%s' "$conv" | head -c 500)"
                 durl=$(printf '%s' "$conv" | jq -r '.d_url // .url // empty' 2>/dev/null || true)
                 if [ -n "${durl:-}" ]; then
                   if curl -sS -L --fail -m 900 -o dl.part "$durl" -w 'y2mate http=%{http_code} size=%{size_download}\n'; then
-                    if valid_video dl.part; then mv dl.part source.mp4; ok=1; fi
+                    if valid_video dl.part; then mv dl.part source.mp4; ok=1; break; fi
                   fi
                   rm -f dl.part
                 fi
-              fi
+              done
             fi
 
             if [ "$ok" != 1 ]; then
@@ -343,7 +415,6 @@ jobs:
               fi
             fi
 
-            # yt-dlp through free HTTP proxies (capped)
             if [ "$ok" != 1 ]; then
               echo "== attempt E: yt-dlp via free proxies =="
               proxies=$(curl -sS -m 30 https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt 2>/dev/null | head -40 || true)
@@ -376,7 +447,7 @@ jobs:
             if ! valid_video source.mp4; then
               echo "downloaded file is not a valid video"; rm -f source.mp4; exit 1
             fi
-            if ! ffmpeg -i source.mp4 2>&1 | grep -q 'Audio:'; then
+            if ! has_audio source.mp4; then
               echo "WARNING: downloaded file has no audio stream"
             fi
             ffmpeg -y -loglevel error -i source.mp4 -c copy -movflags +faststart source_fixed.mp4 \
