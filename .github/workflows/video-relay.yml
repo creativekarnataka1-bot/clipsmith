@@ -57,28 +57,38 @@ jobs:
               ffmpeg -y -loglevel error -i "$1" -i "$2" -c copy "$3" 2>/dev/null \
                 || ffmpeg -y -loglevel error -i "$1" -i "$2" -c:v copy -c:a aac -b:a 128k "$3"
             }
-            # Try to download a video from an HLS/DASH URL: $1=url
+            # Try to download a video from an HLS/DASH URL:
+            # $1=url $2=tag $3=optional origin; www.youtube.com links inside
+            # the manifest get rewritten onto it (instance-proxied fetches)
             try_manifest() {
-              local url="$1" tag="$2"
+              local url="$1" tag="$2" origin="${3:-}"
+              local ext=m3u8
+              case "$tag" in dash*) ext=mpd ;; esac
+              local mf="man_$tag.$ext"
               echo "[$tag] fetching manifest: $url"
-              if ! curl -sS -L --fail -m 60 -o "man_$tag" \
+              if ! curl -sS -L --fail -m 60 -o "$mf" \
                    -w "[$tag] http=%{http_code} size=%{size_download} final=%{url_effective}\n" "$url"; then
                 echo "[$tag] manifest fetch failed"
-                rm -f "man_$tag"
+                rm -f "$mf"
                 return 1
               fi
-              echo "[$tag] head: $(head -c 400 "man_$tag" | tr '\n' ' ')"
-              if ! head -c 64 "man_$tag" | grep -qE '#EXTM3U|<\?xml'; then
+              echo "[$tag] head: $(head -c 400 "$mf" | tr '\n' ' ')"
+              if ! head -c 64 "$mf" | grep -qE '#EXTM3U|<\?xml'; then
                 echo "[$tag] not a manifest"
-                rm -f "man_$tag"
+                rm -f "$mf"
                 return 1
               fi
-              if timeout 600 ffmpeg -y -loglevel warning -i "man_$tag" -c copy -movflags +faststart \
+              if [ -n "$origin" ]; then
+                sed -i "s#https\?://www\.youtube\.com/#$origin/#g" "$mf"
+                echo "[$tag] rewrote www.youtube.com links onto $origin"
+              fi
+              if timeout 600 ffmpeg -y -loglevel warning -allowed_extensions ALL \
+                   -i "$mf" -c copy -movflags +faststart \
                    "hlsout_$tag.mp4" 2> "hlslog_$tag.txt"; then
                 if valid_video "hlsout_$tag.mp4"; then
                   if ! has_audio "hlsout_$tag.mp4"; then
                     echo "[$tag] no audio in muxed output; trying separate audio playlist"
-                    auri=$(grep -o 'URI="[^"]*"' "man_$tag" | head -1 | sed 's/URI="//;s/"$//' || true)
+                    auri=$(grep -o 'URI="[^"]*"' "$mf" | head -1 | sed 's/URI="//;s/"$//' || true)
                     if [ -n "${auri:-}" ]; then
                       case "$auri" in
                         http*) aurl="$auri" ;;
@@ -124,8 +134,8 @@ jobs:
               echo "dashUrl=$dashurl"
 
               # A0: HLS / DASH manifests from the API
-              if [ -n "${hlsurl:-}" ] && try_manifest "$hlsurl" "hls_api"; then ok=1; break; fi
-              if [ "$ok" != 1 ] && [ -n "${dashurl:-}" ] && try_manifest "$dashurl" "dash_api"; then ok=1; break; fi
+              if [ -n "${hlsurl:-}" ] && try_manifest "$hlsurl" "hls_api" "$inst"; then ok=1; break; fi
+              if [ "$ok" != 1 ] && [ -n "${dashurl:-}" ] && try_manifest "$dashurl" "dash_api" "$inst"; then ok=1; break; fi
               # A0b: instance manifest endpoints (follow redirects)
               if [ "$ok" != 1 ] && try_manifest "$inst/api/manifest/hls/$VIDEO_ID.m3u8" "hls_inst"; then ok=1; break; fi
               if [ "$ok" != 1 ] && try_manifest "$inst/api/manifest/dash/$VIDEO_ID.mpd" "dash_inst"; then ok=1; break; fi
@@ -335,7 +345,7 @@ jobs:
                   echo "warp-cli version: $(warp-cli --version 2>&1 || true)"
                   sudo systemctl enable --now warp-svc 2>&1 || true
                   sleep 3
-                  echo "registration: $(sudo warp-cli registration new 2>&1 || true)"
+                  echo "registration: $(sudo warp-cli registration new --accept-tos 2>&1 || true)"
                   echo "mode: $(sudo warp-cli mode proxy 2>&1 || true)"
                   echo "connect: $(sudo warp-cli connect 2>&1 || true)"
                   for i in $(seq 1 15); do
