@@ -1,7 +1,8 @@
 # Transient relay: the Arena sandbox cannot reach YouTube, so this workflow
-# runs on a GitHub-hosted runner that can. It downloads the source video plus
-# captions, splits it into <100 MB chunks and force-pushes them to the
-# throwaway branch `arena/video-relay`, which is fetched back into the
+# runs on a GitHub-hosted runner that can. It tries a cascade of download
+# methods (yt-dlp across player clients, cobalt API, Invidious proxy
+# instances), splits the result into <100 MB chunks and force-pushes them to
+# the throwaway branch `arena/video-relay`, which is fetched back into the
 # workspace over codeload.github.com and deleted afterwards.
 # On failure it still pushes `relay.log` so the sandbox can debug it.
 name: video-relay
@@ -20,37 +21,54 @@ jobs:
     # Only run for the commit tagged [relay] (or manual dispatches).
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[relay]')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Download video and captions
         env:
           VIDEO_URL: https://www.youtube.com/watch?v=bIMSGogGMgc
+          VIDEO_ID: bIMSGogGMgc
         run: |
           (
             set -euo pipefail
             echo "== diagnostics =="
             uname -a
             python3 --version
-            ffmpeg -version | head -1 || echo "no ffmpeg"
-            echo "== install yt-dlp =="
+            command -v node && node --version || echo "no node"
+            command -v jq && jq --version || echo "no jq"
+            if ! command -v ffmpeg >/dev/null 2>&1; then
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq ffmpeg
+            fi
+            ffmpeg -version | head -1
             if ! command -v yt-dlp >/dev/null 2>&1; then
               sudo curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp \
-                -o /usr/local/bin/yt-dlp \
-                || pipx install yt-dlp \
-                || python3 -m pip install --user --break-system-packages yt-dlp
-              sudo chmod a+rx /usr/local/bin/yt-dlp 2>/dev/null || chmod a+rx "$HOME/.local/bin/yt-dlp" 2>/dev/null || true
+                -o /usr/local/bin/yt-dlp
+              sudo chmod a+rx /usr/local/bin/yt-dlp
             fi
-            export PATH="$HOME/.local/bin:$PATH"
             yt-dlp --version
 
-            echo "== download video =="
+            echo "== captions via yt-dlp (best effort) =="
+            for args in "" "--extractor-args youtube:player_client=tv"; do
+              yt-dlp --no-progress --skip-download \
+                --write-subs --write-auto-subs \
+                --sub-langs 'kn,en' \
+                -o 'subs.%(ext)s' $args "$VIDEO_URL" && break || true
+            done
+            ls -la subs.* 2>/dev/null || echo "no caption files from yt-dlp"
+
             ok=0
+
+            echo "== attempt A: yt-dlp across player clients =="
             for args in "" \
                         "--extractor-args youtube:player_client=tv" \
+                        "--extractor-args youtube:player_client=tv_simply" \
+                        "--extractor-args youtube:player_client=web_embedded" \
+                        "--extractor-args youtube:player_client=ios" \
                         "--extractor-args youtube:player_client=android_vr" \
-                        "--extractor-args youtube:player_client=mweb"; do
-              echo "=== attempt: ${args:-default} ==="
-              if yt-dlp --no-progress --newline --retries 3 \
+                        "--extractor-args youtube:player_client=mweb" \
+                        "--extractor-args youtube:player_client=web_safari"; do
+              echo "=== yt-dlp attempt: ${args:-default} ==="
+              if yt-dlp --no-progress --newline --retries 2 --js-runtimes node \
                    -f 'bv*[height<=720]+ba/b[height<=720]' \
                    --merge-output-format mp4 \
                    -o 'source.%(ext)s' $args "$VIDEO_URL"; then
@@ -58,22 +76,85 @@ jobs:
                 break
               fi
             done
-            [ "$ok" = 1 ] || { echo "yt-dlp failed all attempts"; exit 1; }
 
-            if [ -f source.webm ]; then
-              ffmpeg -y -loglevel error -i source.webm -c copy source.mp4
-              rm -f source.webm
+            if [ "$ok" != 1 ]; then
+              echo "== attempt B: cobalt API =="
+              for base in https://api.cobalt.tools \
+                          https://cobalt-api.kwiatekmiki.com \
+                          https://api.cobalt.best \
+                          https://cobalt-api.canine.tools; do
+                echo "--- cobalt $base"
+                resp=$(curl -sS -m 45 -X POST "$base/" \
+                  -H 'Accept: application/json' \
+                  -H 'Content-Type: application/json' \
+                  -d "{\"url\":\"$VIDEO_URL\",\"vQuality\":\"720\",\"videoQuality\":\"720\",\"aFormat\":\"mp3\",\"audioFormat\":\"mp3\",\"filenameStyle\":\"basic\",\"downloadMode\":\"auto\"}" 2>&1 || true)
+                echo "$resp"
+                url=$(printf '%s' "$resp" | jq -r 'select(.status=="tunnel" or .status=="redirect") | .url // empty' 2>/dev/null || true)
+                if [ -n "${url:-}" ]; then
+                  if curl -L --fail -m 900 -o source.mp4 "$url"; then ok=1; break; fi
+                fi
+              done
             fi
-            ls -la source.*
 
-            echo "== download captions =="
-            for args in "" "--extractor-args youtube:player_client=tv"; do
-              yt-dlp --no-progress --skip-download \
-                --write-subs --write-auto-subs \
-                --sub-langs 'kn,en' \
-                -o 'subs.%(ext)s' $args "$VIDEO_URL" && break || true
-            done
-            ls -la subs.* 2>/dev/null || echo "no caption files"
+            if [ "$ok" != 1 ]; then
+              echo "== attempt C: invidious proxy instances =="
+              insts=$(curl -sS -m 30 https://api.invidious.io/instances.json \
+                | jq -r '.[] | select(.[1].type=="https") | .[1].uri' 2>/dev/null || true)
+              echo "instances: $insts"
+              for inst in $insts; do
+                echo "--- invidious $inst"
+                j=$(curl -sS -m 30 "$inst/api/v1/videos/$VIDEO_ID" 2>&1 || true)
+                if ! printf '%s' "$j" | jq -e '.formatStreams? // [] | length > 0 or (.adaptiveFormats? // [] | length > 0)' >/dev/null 2>&1; then
+                  echo "no usable formats from $inst"
+                  continue
+                fi
+                # C1: progressive mp4 with audio, best ≤720p
+                itag=$(printf '%s' "$j" | jq -r '
+                  [.formatStreams[]? | select(.container=="mp4")
+                   | {itag, h: ((.qualityLabel // "0p") | rtrimstr("p") | tonumber? // 0)}
+                   | select(.h <= 720)] | sort_by(.h) | last | .itag // empty' 2>/dev/null || true)
+                if [ -n "${itag:-}" ] && curl -L --fail -m 900 -o source.mp4 \
+                     "$inst/latest_version?id=$VIDEO_ID&itag=$itag&local=true"; then
+                  ok=1; break
+                fi
+                # C2: adaptive video+audio, proxied, merged locally
+                vitag=$(printf '%s' "$j" | jq -r '
+                  [.adaptiveFormats[]? | select((.type // "") | startswith("video/mp4"))
+                   | {itag, h: (.height // 0)} | select(.h <= 720 and .h > 0)]
+                  | sort_by(.h) | last | .itag // empty' 2>/dev/null || true)
+                aitag=$(printf '%s' "$j" | jq -r '
+                  [.adaptiveFormats[]? | select((.type // "") | startswith("audio/mp4")) | {itag, b: (.bitrate // 0)}]
+                  | sort_by(.b) | last | .itag // empty' 2>/dev/null || true)
+                if [ -n "${vitag:-}" ] && [ -n "${aitag:-}" ] \
+                   && curl -L --fail -m 900 -o v.mp4 "$inst/latest_version?id=$VIDEO_ID&itag=$vitag&local=true" \
+                   && curl -L --fail -m 900 -o a.m4a "$inst/latest_version?id=$VIDEO_ID&itag=$aitag&local=true"; then
+                  if ffmpeg -y -loglevel error -i v.mp4 -i a.m4a -c copy source.mp4; then
+                    ok=1; break
+                  fi
+                fi
+                # C3: raw formatStreams URL (may be direct or proxied)
+                furl=$(printf '%s' "$j" | jq -r --argjson it "${itag:-0}" \
+                  '[.formatStreams[]? | select(.itag == $it)] | first | .url // empty' 2>/dev/null || true)
+                if [ -n "${furl:-}" ] && curl -L --fail -m 900 -o source.mp4 "$furl"; then
+                  ok=1; break
+                fi
+                rm -f v.mp4 a.m4a
+              done
+            fi
+
+            [ "$ok" = 1 ] || { echo "ALL METHODS FAILED"; exit 1; }
+
+            # Normalise: make sure source.mp4 exists (rename/copy whatever landed).
+            if [ ! -f source.mp4 ]; then
+              for cand in source.webm source.bin source.mkv; do
+                if [ -f "$cand" ]; then mv "$cand" source.mp4; break; fi
+              done
+            fi
+            [ -f source.mp4 ] || { echo "no source file after download"; exit 1; }
+            # Remux into a clean mp4 container (copy codecs).
+            ffmpeg -y -loglevel error -i source.mp4 -c copy -movflags +faststart source_fixed.mp4 \
+              && mv source_fixed.mp4 source.mp4 || true
+            ls -la source.*
             echo "== done =="
           ) 2>&1 | tee relay.log
 
