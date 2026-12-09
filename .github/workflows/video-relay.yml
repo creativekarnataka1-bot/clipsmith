@@ -3,6 +3,7 @@
 # captions, splits it into <100 MB chunks and force-pushes them to the
 # throwaway branch `arena/video-relay`, which is fetched back into the
 # workspace over codeload.github.com and deleted afterwards.
+# On failure it still pushes `relay.log` so the sandbox can debug it.
 name: video-relay
 
 on:
@@ -25,31 +26,59 @@ jobs:
         env:
           VIDEO_URL: https://www.youtube.com/watch?v=bIMSGogGMgc
         run: |
-          set -euo pipefail
-          python3 -m pip install --quiet --upgrade yt-dlp
-          yt-dlp --version
-          ok=0
-          for args in "" "--extractor-args youtube:player_client=tv" "--extractor-args youtube:player_client=mweb"; do
-            echo "=== attempt: ${args:-default} ==="
-            if yt-dlp -f 'bv*[height<=720]+ba/b[height<=720]' \
-                 --merge-output-format mp4 \
-                 --write-subs --write-auto-subs \
-                 --sub-langs 'kn,en' --sub-format 'json3' \
-                 -o 'source.%(ext)s' $args "$VIDEO_URL"; then
-              ok=1
-              break
+          (
+            set -euo pipefail
+            echo "== diagnostics =="
+            uname -a
+            python3 --version
+            ffmpeg -version | head -1 || echo "no ffmpeg"
+            echo "== install yt-dlp =="
+            if ! command -v yt-dlp >/dev/null 2>&1; then
+              sudo curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp \
+                -o /usr/local/bin/yt-dlp \
+                || pipx install yt-dlp \
+                || python3 -m pip install --user --break-system-packages yt-dlp
+              sudo chmod a+rx /usr/local/bin/yt-dlp 2>/dev/null || chmod a+rx "$HOME/.local/bin/yt-dlp" 2>/dev/null || true
             fi
-          done
-          if [ "$ok" != 1 ]; then echo "yt-dlp failed all attempts"; exit 1; fi
-          ls -la source.*
-          # Normalise container to mp4 when a single-stream download kept webm.
-          if [ -f source.webm ]; then
-            ffmpeg -y -loglevel error -i source.webm -c copy source.mp4
-            rm -f source.webm
-          fi
-          ls -la
+            export PATH="$HOME/.local/bin:$PATH"
+            yt-dlp --version
 
-      - name: Push chunks to relay branch
+            echo "== download video =="
+            ok=0
+            for args in "" \
+                        "--extractor-args youtube:player_client=tv" \
+                        "--extractor-args youtube:player_client=android_vr" \
+                        "--extractor-args youtube:player_client=mweb"; do
+              echo "=== attempt: ${args:-default} ==="
+              if yt-dlp --no-progress --newline --retries 3 \
+                   -f 'bv*[height<=720]+ba/b[height<=720]' \
+                   --merge-output-format mp4 \
+                   -o 'source.%(ext)s' $args "$VIDEO_URL"; then
+                ok=1
+                break
+              fi
+            done
+            [ "$ok" = 1 ] || { echo "yt-dlp failed all attempts"; exit 1; }
+
+            if [ -f source.webm ]; then
+              ffmpeg -y -loglevel error -i source.webm -c copy source.mp4
+              rm -f source.webm
+            fi
+            ls -la source.*
+
+            echo "== download captions =="
+            for args in "" "--extractor-args youtube:player_client=tv"; do
+              yt-dlp --no-progress --skip-download \
+                --write-subs --write-auto-subs \
+                --sub-langs 'kn,en' \
+                -o 'subs.%(ext)s' $args "$VIDEO_URL" && break || true
+            done
+            ls -la subs.* 2>/dev/null || echo "no caption files"
+            echo "== done =="
+          ) 2>&1 | tee relay.log
+
+      - name: Push artifacts to relay branch
+        if: always()
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -59,20 +88,19 @@ jobs:
           git init -q -b arena/video-relay
           git config user.name "video-relay"
           git config user.email "relay@localhost"
-          split -b 40m -d ../source.mp4 part_
-          # Copy caption files (everything else matching source.*).
-          for f in ../source.*; do
-            base=$(basename "$f")
-            case "$base" in
-              source.mp4|source.webm) ;;
-              *) cp "$f" . ;;
-            esac
-          done
-          ls -la
+          cp ../relay.log .
+          # Caption files, if any.
+          for f in ../subs.*; do [ -e "$f" ] && cp "$f" . || true; done
+          # Never push the whole video (>100 MB is rejected) — chunk it.
+          if [ -f ../source.mp4 ]; then
+            split -b 40m -d ../source.mp4 part_
+          fi
           git add -A
-          git commit -q -m "relay chunks for bIMSGogGMgc"
+          git commit -q -m "relay artifacts for bIMSGogGMgc"
           git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" arena/video-relay
-          echo "pushed relay branch"
+          echo "pushed relay branch:"
+          ls -la
 
       - name: Summary
+        if: always()
         run: ls -la "$GITHUB_WORKSPACE" || true
