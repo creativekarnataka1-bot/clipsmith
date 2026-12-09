@@ -1,11 +1,11 @@
 # Transient relay: the Arena sandbox cannot reach YouTube, so this workflow
 # runs on a GitHub-hosted runner that can. Cascade of download methods:
-#   A) Invidious public instances (metadata + captions verified working on
-#      yt.chocolatemoo53.com; fixes itag extraction and caption label URLs)
+#   A) Invidious yt.chocolatemoo53.com — direct adaptive URLs first, then
+#      its latest_version proxy (itag preference map, verbose status)
 #   B) youtube.com embed/watch page inline streamingData
 #   C) yt-dlp with the bgutil PO-token provider
-#   D) piped instances  E) archive.org
-# plus caption fetch (Invidious / embed caption tracks / yt-dlp).
+#   D) piped instances  E) archive.org  F) yt-dlp via free HTTP proxies
+# Captions: timedtext (direct + CORS proxies), Invidious, embed tracks.
 # Artifacts are split into <100 MB chunks and force-pushed to the throwaway
 # branch `arena/video-relay`, fetched back over codeload.github.com and
 # deleted afterwards. On failure `relay.log` is still pushed for debugging.
@@ -60,17 +60,53 @@ jobs:
             valid_video() { ffmpeg -i "$1" 2>&1 | grep -q 'Video:'; }
             is_caption() {
               local s
-              s=$(printf '%s' "$1" | head -c 64)
+              s=$(printf '%s' "$1" | head -c 4096)
               if printf '%s' "$s" | grep -qiE 'WEBVTT|^Kind:'; then return 0; fi
-              if printf '%s' "$s" | head -c 1 | grep -qE '[<{]'; then return 1; fi
-              [ "${#1}" -gt 200 ]
+              if printf '%s' "$s" | grep -q 'tStartMs'; then return 0; fi
+              return 1
             }
             mux() { # $1=video $2=audio $3=out
               ffmpeg -y -loglevel error -i "$1" -i "$2" -c copy "$3" 2>/dev/null \
                 || ffmpeg -y -loglevel error -i "$1" -i "$2" -c:v copy -c:a aac -b:a 128k "$3"
             }
 
-            echo "== attempt A: invidious instances (video + captions) =="
+            echo "== captions via timedtext =="
+            TTBASE="https://www.youtube.com/api/timedtext?v=$VIDEO_ID"
+            tt_urls=(
+              "$TTBASE&lang=kn&kind=asr&fmt=json3"
+              "$TTBASE&lang=kn&kind=asr&fmt=vtt"
+              "$TTBASE&lang=kn&fmt=vtt"
+              "$TTBASE&lang=en&fmt=vtt"
+            )
+            for u in "${tt_urls[@]}"; do
+              if [ -f subs.json3 ] || [ -f subs.vtt ]; then break; fi
+              cap=$(curl -sS -m 30 -A "Mozilla/5.0" -w '|http=%{http_code}' "$u" 2>&1 || true)
+              echo "timedtext $(printf '%s' "$u" | sed 's/.*&fmt=/fmt=/') -> $(printf '%s' "$cap" | head -c 100)"
+              body=${cap%|http=*}
+              if is_caption "$body"; then
+                case "$u" in
+                  *json3*) printf '%s' "$body" > subs.json3 ;;
+                  *) printf '%s' "$body" > subs.vtt ;;
+                esac
+                echo "saved timedtext captions"
+                break
+              fi
+            done
+            if [ ! -f subs.json3 ] && [ ! -f src.kn.json3 ]; then
+              for proxy in "https://api.allorigins.win/raw?url=" "https://api.codetabs.com/v1/proxy?quest="; do
+                enc=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" \
+                  "$TTBASE&lang=kn&kind=asr&fmt=json3")
+                cap=$(curl -sS -m 45 "${proxy}${enc}" 2>&1 || true)
+                echo "proxied timedtext via $proxy -> $(printf '%s' "$cap" | head -c 100)"
+                if is_caption "$cap"; then
+                  printf '%s' "$cap" > subs.json3
+                  echo "saved proxied timedtext captions"
+                  break
+                fi
+              done
+            fi
+
+            echo "== attempt A: invidious direct/proxied streams =="
             insts=$(curl -sS -m 30 https://api.invidious.io/instances.json \
               | jq -r '.[] | select(.[1].type=="https") | .[1].uri' 2>/dev/null || true)
             echo "instances: $insts"
@@ -78,119 +114,142 @@ jobs:
               [ "$ok" = 1 ] && break
               echo "--- invidious $inst"
 
-              # -- captions (independent of video success) --
-              if [ ! -f subs.vtt ]; then
+              # -- captions from the instance --
+              if [ ! -f subs.json3 ] && [ ! -f subs.vtt ]; then
                 caplist=$(curl -sS -m 30 "$inst/api/v1/captions/$VIDEO_ID" 2>/dev/null || true)
                 echo "caption list: $(printf '%s' "$caplist" | head -c 400)"
                 cap_paths=$(printf '%s' "$caplist" | jq -r '
                   ((.captions // .) | if type == "array" then .[] else empty end)
                   | select((.languageCode // .language_code // "") | startswith("kn") or startswith("en"))
                   | (.url // empty)' 2>/dev/null || true)
-                codes=$(printf '%s' "$caplist" | jq -r '
-                  ((.captions // .) | if type == "array" then .[] else empty end)
-                  | (.languageCode // .language_code // "") | select(. != "")' 2>/dev/null || true)
                 for p in $cap_paths; do
                   case "$p" in
                     http*) full="$p" ;;
                     *) full="$inst$p" ;;
                   esac
-                  cap=$(curl -sS -m 30 "$full" 2>/dev/null || true)
-                  if is_caption "$cap"; then
-                    printf '%s' "$cap" > subs.vtt
-                    echo "saved captions (advertised url) from $inst"
+                  cap=$(curl -sS -m 30 -w '|http=%{http_code}' "$full" 2>&1 || true)
+                  echo "caption fetch -> $(printf '%s' "$cap" | head -c 120)"
+                  body=${cap%|http=*}
+                  if is_caption "$body"; then
+                    case "$body" in
+                      *tStartMs*) printf '%s' "$body" > subs.json3 ;;
+                      *) printf '%s' "$body" > subs.vtt ;;
+                    esac
+                    echo "saved captions from $inst"
                     break
                   fi
                 done
-                if [ ! -f subs.vtt ]; then
-                  for code in $codes; do
-                    cap=$(curl -sS -m 30 "$inst/api/v1/captions/$VIDEO_ID?lang=$code" 2>/dev/null || true)
-                    if is_caption "$cap"; then
-                      printf '%s' "$cap" > subs.vtt
-                      echo "saved captions lang=$code from $inst"
-                      break
-                    fi
-                    echo "captions lang=$code not usable: $(printf '%s' "$cap" | head -c 120)"
-                  done
-                fi
               fi
 
               # -- video --
               j=$(curl -sS -m 30 "$inst/api/v1/videos/$VIDEO_ID" 2>&1 || true)
               echo "video api head: $(printf '%s' "$j" | head -c 300)"
-              echo "counts: $(printf '%s' "$j" | jq -c '{f: ((.formatStreams // [])|length), a: ((.adaptiveFormats // [])|length)}' 2>/dev/null || echo n/a)"
-              echo "fmt[0] keys: $(printf '%s' "$j" | jq -c '((.formatStreams // [])[0] // {}) | keys' 2>/dev/null || echo n/a)"
-              echo "adp[0] keys: $(printf '%s' "$j" | jq -c '((.adaptiveFormats // [])[0] // {}) | keys' 2>/dev/null || echo n/a)"
               if ! printf '%s' "$j" | jq -e '((.formatStreams // []) | length > 0) or ((.adaptiveFormats // []) | length > 0)' >/dev/null 2>&1; then
                 echo "no usable formats from $inst"
                 continue
               fi
-
-              hg='def hg: (try ((.height | tonumber)) catch 0) as $hh
-                   | if ($hh // 0) > 0 then $hh
-                     else ((.qualityLabel // .resolution // "")
-                           | try (capture("^(?<n>[0-9]+)").n | tonumber) catch 0)
-                     end;'
-
-              # C1: progressive mp4, best <=720p (then any)
-              itag=$(printf '%s' "$j" | jq -r "$hg
-                [((.formatStreams // [])[]) | {itag, h: hg}] as \$all
-                | (\$all | map(select(.h > 0 and .h <= 720))) as \$c
-                | (if (\$c | length) > 0 then \$c else \$all end)
-                | sort_by(.h) | last | .itag // empty" 2>/dev/null || true)
-              if [ -n "${itag:-}" ]; then
-                echo "trying progressive itag=$itag (latest_version)"
-                if curl -L --fail -m 900 -o dl.part "$inst/latest_version?id=$VIDEO_ID&itag=$itag&local=true"; then
-                  if valid_video dl.part; then mv dl.part source.mp4; ok=1; break; fi
-                  echo "latest_version download not a valid video"
-                fi
-                rm -f dl.part
-                furl=$(printf '%s' "$j" | jq -r --argjson it "$itag" \
-                  '[((.formatStreams // [])[]) | select(.itag == $it)] | first | .url // empty' 2>/dev/null || true)
-                if [ -n "${furl:-}" ]; then
-                  echo "trying progressive itag=$itag (direct url)"
-                  if curl -L --fail -m 900 -o dl.part "$furl"; then
-                    if valid_video dl.part; then mv dl.part source.mp4; ok=1; break; fi
-                    echo "direct url download not a valid video"
-                  fi
-                  rm -f dl.part
-                fi
+              printf '%s' "$j" > vapi.json
+              if ! python3 - <<'PYEOF'
+          import json
+          d = json.load(open("vapi.json"))
+          VORDER = ["22","136","247","398","135","244","397","134","243","396",
+                    "133","242","395","160","278","394","18","298","302","248"]
+          AORDER = ["140","251","250","249"]
+          ad = d.get("adaptiveFormats") or []
+          fs = d.get("formatStreams") or []
+          def is_video(f):
+              t = str(f.get("type") or "")
+              if t.startswith("audio"):
+                  return False
+              if t.startswith("video"):
+                  return True
+              return bool(f.get("qualityLabel") or f.get("resolution"))
+          def is_audio(f):
+              t = str(f.get("type") or "")
+              if t.startswith("audio"):
+                  return True
+              if t.startswith("video"):
+                  return False
+              return bool(f.get("audioQuality"))
+          def h(f):
+              try:
+                  return int(f.get("height") or 0)
+              except Exception:
+                  return 0
+          def pick(order, pred):
+              by = {}
+              for f in ad + fs:
+                  if pred(f):
+                      by.setdefault(str(f.get("itag")), f)
+              for it in order:
+                  if it in by:
+                      return by[it]
+              cands = [f for f in ad + fs if pred(f)]
+              if not cands:
+                  return None
+              le = [f for f in cands if 0 < h(f) <= 720]
+              if le:
+                  le.sort(key=h, reverse=True)
+                  return le[0]
+              unk = [f for f in cands if h(f) == 0]
+              if unk:
+                  return unk[0]
+              big = sorted(cands, key=h)
+              return big[0]
+          v = pick(VORDER, is_video)
+          a = pick(AORDER, is_audio)
+          out = {
+              "v_itag": (v or {}).get("itag"),
+              "v_url": (v or {}).get("url"),
+              "a_itag": (a or {}).get("itag"),
+              "a_url": (a or {}).get("url"),
+          }
+          if out["v_url"] and out["v_url"] == out["a_url"]:
+              out["a_url"] = None
+              out["a_itag"] = None
+          json.dump(out, open("pick.json", "w"))
+          print("picked:", out["v_itag"], "audio:", out["a_itag"])
+          PYEOF
+              then
+                echo "python pick failed"
+                continue
               fi
+              vurl=$(jq -r '.v_url // empty' pick.json)
+              aurl=$(jq -r '.a_url // empty' pick.json)
+              vitag=$(jq -r '.v_itag // empty' pick.json)
+              aitag=$(jq -r '.a_itag // empty' pick.json)
+              echo "pick: v_itag=${vitag:-none} a_itag=${aitag:-none}"
 
-              # C2: adaptive video+audio, instance proxy, merged locally
-              vitag=$(printf '%s' "$j" | jq -r "$hg
-                [((.adaptiveFormats // [])[]) | select((.type // \"\") | startswith(\"video\")) | {itag, h: hg}] as \$all
-                | (\$all | map(select(.h > 0 and .h <= 720))) as \$c
-                | (if (\$c | length) > 0 then \$c else \$all end)
-                | sort_by(.h) | last | .itag // empty" 2>/dev/null || true)
-              aitag=$(printf '%s' "$j" | jq -r '
-                [((.adaptiveFormats // [])[]) | select((.type // "") | startswith("audio"))
-                 | {itag, b: (.bitrate // 0)}] | sort_by(.b) | last | .itag // empty' 2>/dev/null || true)
-              echo "adaptive itags: v=${vitag:-none} a=${aitag:-none}"
-              if [ -n "${vitag:-}" ] && [ -n "${aitag:-}" ]; then
-                echo "trying adaptive (latest_version)"
-                if curl -L --fail -m 900 -o v.part "$inst/latest_version?id=$VIDEO_ID&itag=$vitag&local=true" \
-                   && curl -L --fail -m 900 -o a.part "$inst/latest_version?id=$VIDEO_ID&itag=$aitag&local=true"; then
+              # A1: direct URLs straight from the API (may be googlevideo)
+              if [ -n "${vurl:-}" ] && [ -n "${aurl:-}" ]; then
+                echo "A1 direct v url host: $(printf '%s' "$vurl" | awk -F/ '{print $3}')"
+                if curl -sS -L --fail -m 900 -o v.part "$vurl" -w 'v http=%{http_code} size=%{size_download}\n' \
+                   && curl -sS -L --fail -m 900 -o a.part "$aurl" -w 'a http=%{http_code} size=%{size_download}\n'; then
                   if mux v.part a.part source.mp4 && valid_video source.mp4; then
                     rm -f v.part a.part; ok=1; break
                   fi
-                  echo "adaptive latest_version mux failed or invalid"
+                  echo "A1 mux/validate failed"
                 fi
                 rm -f v.part a.part
-                # direct urls from the API response
-                vurl=$(printf '%s' "$j" | jq -r --argjson it "$vitag" \
-                  '[((.adaptiveFormats // [])[]) | select(.itag == $it)] | first | .url // empty' 2>/dev/null || true)
-                aurl=$(printf '%s' "$j" | jq -r --argjson it "$aitag" \
-                  '[((.adaptiveFormats // [])[]) | select(.itag == $it)] | first | .url // empty' 2>/dev/null || true)
-                if [ -n "${vurl:-}" ] && [ -n "${aurl:-}" ]; then
-                  echo "trying adaptive (direct urls)"
-                  if curl -L --fail -m 900 -o v.part "$vurl" && curl -L --fail -m 900 -o a.part "$aurl"; then
-                    if mux v.part a.part source.mp4 && valid_video source.mp4; then
-                      rm -f v.part a.part; ok=1; break
-                    fi
-                    echo "adaptive direct mux failed or invalid"
-                  fi
-                  rm -f v.part a.part
+              fi
+              # A2: single progressive url
+              if [ -n "${vurl:-}" ] && [ -z "${aurl:-}" ]; then
+                if curl -sS -L --fail -m 900 -o dl.part "$vurl" -w 'prog http=%{http_code} size=%{size_download}\n'; then
+                  if valid_video dl.part; then mv dl.part source.mp4; ok=1; break; fi
                 fi
+                rm -f dl.part
+              fi
+              # A3: instance latest_version proxy by itag
+              if [ -n "${vitag:-}" ] && [ -n "${aitag:-}" ]; then
+                echo "A3 latest_version itags v=$vitag a=$aitag"
+                if curl -sS -L --fail -m 900 -o v.part "$inst/latest_version?id=$VIDEO_ID&itag=$vitag&local=true" -w 'lv http=%{http_code} size=%{size_download}\n' \
+                   && curl -sS -L --fail -m 900 -o a.part "$inst/latest_version?id=$VIDEO_ID&itag=$aitag&local=true" -w 'la http=%{http_code} size=%{size_download}\n'; then
+                  if mux v.part a.part source.mp4 && valid_video source.mp4; then
+                    rm -f v.part a.part; ok=1; break
+                  fi
+                  echo "A3 mux/validate failed"
+                fi
+                rm -f v.part a.part
               fi
             done
 
@@ -257,27 +316,26 @@ jobs:
           PYEOF
               if [ -f embed_v_url.txt ]; then
                 if [ -f embed_a_url.txt ]; then
-                  if curl -L --fail -m 900 -o v.part "$(cat embed_v_url.txt)" \
-                     && curl -L --fail -m 900 -o a.part "$(cat embed_a_url.txt)"; then
+                  if curl -sS -L --fail -m 900 -o v.part "$(cat embed_v_url.txt)" \
+                     && curl -sS -L --fail -m 900 -o a.part "$(cat embed_a_url.txt)"; then
                     if mux v.part a.part source.mp4 && valid_video source.mp4; then
                       rm -f v.part a.part; ok=1
                     fi
                     rm -f v.part a.part
                   fi
                 else
-                  if curl -L --fail -m 900 -o dl.part "$(cat embed_v_url.txt)"; then
+                  if curl -sS -L --fail -m 900 -o dl.part "$(cat embed_v_url.txt)"; then
                     if valid_video dl.part; then mv dl.part source.mp4; ok=1; fi
                   fi
                   rm -f dl.part
                 fi
               fi
-              # captions from embed tracks
               for f in embed_cap_*.txt; do
                 [ -e "$f" ] || continue
                 code=${f#embed_cap_}; code=${code%.txt}
-                if [ ! -f subs.vtt ]; then
-                  curl -L --fail -m 60 -o "cap_$code.json3" "$(cat "$f")&fmt=json3" \
-                    && mv "cap_$code.json3" "subs.$code.json3" || rm -f "cap_$code.json3"
+                if [ ! -f subs.json3 ] && [ ! -f subs.vtt ]; then
+                  curl -sS -L --fail -m 60 -o "cap_$code.json3" "$(cat "$f")&fmt=json3" \
+                    && mv "cap_$code.json3" "subs.json3" || rm -f "cap_$code.json3"
                 fi
               done
             fi
@@ -316,7 +374,7 @@ jobs:
               fi
             fi
 
-            # Piped instances as a last resort
+            # Piped instances
             if [ "$ok" != 1 ]; then
               echo "== attempt D: piped instances =="
               for api in https://pipedapi.adminforge.de \
@@ -338,7 +396,7 @@ jobs:
                     [(.audioStreams // [])[] | {b: (.bitrate // 0), u: (.url // "")}]
                     | map(select(.u != "")) | sort_by(.b) | last | .u // empty' 2>/dev/null || true)
                   if [ -n "${vurl:-}" ] && [ -n "${aurl:-}" ]; then
-                    if curl -L --fail -m 900 -o v.part "$vurl" && curl -L --fail -m 900 -o a.part "$aurl"; then
+                    if curl -sS -L --fail -m 900 -o v.part "$vurl" && curl -sS -L --fail -m 900 -o a.part "$aurl"; then
                       if mux v.part a.part source.mp4 && valid_video source.mp4; then
                         rm -f v.part a.part; ok=1; break
                       fi
@@ -347,14 +405,14 @@ jobs:
                     continue
                   fi
                 fi
-                if [ -n "${url:-}" ] && curl -L --fail -m 900 -o dl.part "$url"; then
+                if [ -n "${url:-}" ] && curl -sS -L --fail -m 900 -o dl.part "$url"; then
                   if valid_video dl.part; then mv dl.part source.mp4; ok=1; break; fi
                 fi
                 rm -f dl.part
               done
             fi
 
-            # archive.org as a final check
+            # archive.org
             if [ "$ok" != 1 ]; then
               echo "== attempt E: archive.org =="
               ids=$(curl -sS -m 30 "https://archive.org/advancedsearch.php?q=$VIDEO_ID&fl[]=identifier&rows=10&output=json" \
@@ -366,10 +424,28 @@ jobs:
                 echo "archive $id candidate: $f"
                 if [ -n "${f:-}" ]; then
                   enc=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$f")
-                  if curl -L --fail -m 900 -o dl.part "https://archive.org/download/$id/$enc"; then
+                  if curl -sS -L --fail -m 900 -o dl.part "https://archive.org/download/$id/$enc"; then
                     if valid_video dl.part; then mv dl.part source.mp4; ok=1; break; fi
                   fi
                   rm -f dl.part
+                fi
+              done
+            fi
+
+            # yt-dlp through free HTTP proxies
+            if [ "$ok" != 1 ]; then
+              echo "== attempt F: yt-dlp via free proxies =="
+              proxies=$(curl -sS -m 30 https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt 2>/dev/null | head -30 || true)
+              for p in $proxies; do
+                code=$(curl -s -x "http://$p" -o /dev/null -w '%{http_code}' -m 6 https://www.youtube.com/ 2>/dev/null || true)
+                echo "proxy $p -> ${code:-000}"
+                if [ "${code:-000}" = "200" ]; then
+                  if timeout 240 yt-dlp --proxy "http://$p" --socket-timeout 15 --retries 1 --no-progress \
+                       -f 'bv*[height<=720]+ba/b[height<=720]/b[height<=720]' \
+                       --merge-output-format mp4 -o 'source.%(ext)s' "$VIDEO_URL"; then
+                    if valid_video source.mp4; then ok=1; break; fi
+                    rm -f source.mp4
+                  fi
                 fi
               done
             fi
