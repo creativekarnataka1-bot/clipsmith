@@ -87,24 +87,55 @@ jobs:
                 python3 - "$mf" <<'PYFILT' || true
           import re, sys
           p = sys.argv[1]
-          lines = open(p, encoding="utf-8", errors="replace").read().splitlines()
+          raw = open(p, encoding="utf-8", errors="replace").read()
+          lines = raw.splitlines()
+          heads = [i for i, x in enumerate(lines) if x.startswith("#EXT-X-STREAM-INF")]
+          print("structure: STREAM-INF=%d MEDIA=%d res=%s" % (
+              len(heads),
+              sum(1 for x in lines if x.startswith("#EXT-X-MEDIA")),
+              " ".join(sorted(set(re.findall(r"RESOLUTION=\d+x\d+", raw))))))
+          entries = []
+          for i in heads:
+              m = re.search(r"RESOLUTION=\d+x(\d+)", lines[i])
+              h = int(m.group(1)) if m else 0
+              j = i + 1
+              while j < len(lines) and lines[j].startswith("#"):
+                  j += 1
+              if j >= len(lines):
+                  print("urlless structure; leaving playlist untouched")
+                  sys.exit(0)
+              entries.append((i, h, j))
+          if not entries:
+              print("no STREAM-INF entries; leaving playlist untouched")
+              sys.exit(0)
+          le = [e for e in entries if 0 < e[1] <= 720]
+          if le:
+              keep = le
+          else:
+              lowest = min(e[1] for e in entries if e[1] > 0) if any(e[1] > 0 for e in entries) else 0
+              keep = [e for e in entries if e[1] == lowest] or [entries[0]]
+          keep_heads = {e[0] for e in keep}
+          keep_urls = {e[2] for e in keep}
           out, i = [], 0
           while i < len(lines):
-              l = lines[i]
-              if l.startswith("#EXT-X-STREAM-INF"):
-                  block = [l]; i += 1
-                  while i < len(lines) and lines[i].startswith("#") and not lines[i].startswith("#EXT-X-STREAM-INF"):
-                      block.append(lines[i]); i += 1
-                  url = lines[i] if i < len(lines) else ""
-                  m = re.search(r"RESOLUTION=\d+x(\d+)", l)
-                  h = int(m.group(1)) if m else 0
-                  if h == 0 or h <= 720:
-                      out.extend(block); out.append(url)
+              if i in keep_heads:
+                  while i not in keep_urls and i < len(lines) - 1:
+                      out.append(lines[i]); i += 1
+                  out.append(lines[i]); i += 1
+                  continue
+              if i in keep_urls or not lines[i].startswith("#EXT-X-STREAM-INF"):
+                  if not lines[i].startswith("#EXT-X-STREAM-INF"):
+                      out.append(lines[i])
                   i += 1
                   continue
-              out.append(l); i += 1
+              # dropped STREAM-INF: skip its comment block and url line
+              i += 1
+              while i < len(lines) and lines[i].startswith("#") and not lines[i].startswith("#EXT-X-STREAM-INF"):
+                  i += 1
+              if i < len(lines) and not lines[i].startswith("#"):
+                  i += 1
           open(p, "w", encoding="utf-8").write("\n".join(out) + "\n")
-          print("variant filter kept", sum(1 for x in out if not x.startswith("#")), "urls")
+          print("kept variants heights:", [e[1] for e in keep], "of", len(entries))
           PYFILT
               fi
               if timeout 900 ffmpeg -y -loglevel warning -allowed_extensions ALL \
@@ -379,10 +410,10 @@ jobs:
                       reg_out=$(sudo warp-cli registration new --accept-tos 2>&1 || true) ;;
                   esac
                   echo "registration: $reg_out"
-                  echo "mode: $(sudo warp-cli mode proxy 2>&1 || true)"
-                  echo "connect: $(sudo warp-cli connect 2>&1 || true)"
+                  echo "mode: $(sudo warp-cli --accept-tos mode proxy 2>&1 || true)"
+                  echo "connect: $(sudo warp-cli --accept-tos connect 2>&1 || true)"
                   for i in $(seq 1 15); do
-                    st=$(sudo warp-cli status 2>&1 || true)
+                    st=$(sudo warp-cli --accept-tos status 2>&1 || true)
                     echo "warp status: $st"
                     case "$st" in *Connected*) warp_ok=1; break ;; esac
                     sleep 3
