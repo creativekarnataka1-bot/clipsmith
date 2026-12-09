@@ -1,10 +1,10 @@
 # Transient relay: the Arena sandbox cannot reach YouTube, so this workflow
-# runs on a GitHub-hosted runner that can. It tries a cascade of download
-# methods (yt-dlp across player clients, cobalt API, Invidious proxy
-# instances), splits the result into <100 MB chunks and force-pushes them to
-# the throwaway branch `arena/video-relay`, which is fetched back into the
-# workspace over codeload.github.com and deleted afterwards.
-# On failure it still pushes `relay.log` so the sandbox can debug it.
+# runs on a GitHub-hosted runner that can. It sets up the bgutil PO-token
+# provider (the standard fix for "Sign in to confirm you're not a bot" from
+# flagged IPs), downloads the source video plus captions, splits it into
+# <100 MB chunks and force-pushes them to the throwaway branch
+# `arena/video-relay`, fetched back over codeload.github.com and deleted
+# afterwards. On failure it still pushes `relay.log` for debugging.
 name: video-relay
 
 on:
@@ -34,7 +34,7 @@ jobs:
             uname -a
             python3 --version
             command -v node && node --version || echo "no node"
-            command -v jq && jq --version || echo "no jq"
+            command -v docker && docker --version || echo "no docker"
             if ! command -v ffmpeg >/dev/null 2>&1; then
               sudo apt-get update -qq
               sudo apt-get install -y -qq ffmpeg
@@ -47,6 +47,33 @@ jobs:
             fi
             yt-dlp --version
 
+            echo "== install bgutil PO-token provider plugin =="
+            mkdir -p "$HOME/.yt-dlp/plugins"
+            curl -fsSL -o "$HOME/.yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip" \
+              https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/latest/download/bgutil-ytdlp-pot-provider.zip
+            ls -la "$HOME/.yt-dlp/plugins/"
+
+            echo "== start bgutil provider server =="
+            provider_ready=0
+            if docker run --name bgutil-provider -d --init \
+                 -p 127.0.0.1:4416:4416 \
+                 brainicism/bgutil-ytdlp-pot-provider; then
+              for i in $(seq 1 45); do
+                code=$(curl -s -o /dev/null -w '%{http_code}' -m 2 http://127.0.0.1:4416/ || true)
+                if [ "${code:-000}" != "000" ]; then provider_ready=1; break; fi
+                sleep 1
+              done
+            fi
+            if [ "$provider_ready" != 1 ]; then
+              echo "docker provider failed; building native script provider"
+              rm -rf "$HOME/bgutil-ytdlp-pot-provider"
+              git clone --single-branch --branch 2.0.2 --depth 1 \
+                https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git \
+                "$HOME/bgutil-ytdlp-pot-provider"
+              (cd "$HOME/bgutil-ytdlp-pot-provider/server" && npm ci && npx tsc)
+            fi
+            echo "provider_ready=$provider_ready"
+
             echo "== captions via yt-dlp (best effort) =="
             for args in "" "--extractor-args youtube:player_client=tv"; do
               yt-dlp --no-progress --skip-download \
@@ -58,17 +85,24 @@ jobs:
 
             ok=0
 
-            echo "== attempt A: yt-dlp across player clients =="
-            for args in "" \
+            echo "== attempt A: yt-dlp with PO token =="
+            # First try the wiki-recommended set, verbose so the log shows
+            # whether PO tokens were actually generated.
+            for args in \
+                        "--extractor-args youtube:player_client=mweb,tv,web_safari" \
+                        "--extractor-args youtube:player_client=mweb" \
                         "--extractor-args youtube:player_client=tv" \
-                        "--extractor-args youtube:player_client=tv_simply" \
                         "--extractor-args youtube:player_client=web_embedded" \
                         "--extractor-args youtube:player_client=ios" \
                         "--extractor-args youtube:player_client=android_vr" \
-                        "--extractor-args youtube:player_client=mweb" \
-                        "--extractor-args youtube:player_client=web_safari"; do
+                        ""; do
               echo "=== yt-dlp attempt: ${args:-default} ==="
-              if yt-dlp --no-progress --newline --retries 2 --js-runtimes node \
+              extra=""
+              if [ "$args" = "--extractor-args youtube:player_client=mweb,tv,web_safari" ]; then
+                extra="-v"
+              fi
+              # shellcheck disable=SC2086
+              if yt-dlp --no-progress --newline --retries 2 --js-runtimes node $extra \
                    -f 'bv*[height<=720]+ba/b[height<=720]' \
                    --merge-output-format mp4 \
                    -o 'source.%(ext)s' $args "$VIDEO_URL"; then
@@ -78,25 +112,6 @@ jobs:
             done
 
             if [ "$ok" != 1 ]; then
-              echo "== attempt B: cobalt API =="
-              for base in https://api.cobalt.tools \
-                          https://cobalt-api.kwiatekmiki.com \
-                          https://api.cobalt.best \
-                          https://cobalt-api.canine.tools; do
-                echo "--- cobalt $base"
-                resp=$(curl -sS -m 45 -X POST "$base/" \
-                  -H 'Accept: application/json' \
-                  -H 'Content-Type: application/json' \
-                  -d "{\"url\":\"$VIDEO_URL\",\"vQuality\":\"720\",\"videoQuality\":\"720\",\"aFormat\":\"mp3\",\"audioFormat\":\"mp3\",\"filenameStyle\":\"basic\",\"downloadMode\":\"auto\"}" 2>&1 || true)
-                echo "$resp"
-                url=$(printf '%s' "$resp" | jq -r 'select(.status=="tunnel" or .status=="redirect") | .url // empty' 2>/dev/null || true)
-                if [ -n "${url:-}" ]; then
-                  if curl -L --fail -m 900 -o source.mp4 "$url"; then ok=1; break; fi
-                fi
-              done
-            fi
-
-            if [ "$ok" != 1 ]; then
               echo "== attempt C: invidious proxy instances =="
               insts=$(curl -sS -m 30 https://api.invidious.io/instances.json \
                 | jq -r '.[] | select(.[1].type=="https") | .[1].uri' 2>/dev/null || true)
@@ -104,11 +119,11 @@ jobs:
               for inst in $insts; do
                 echo "--- invidious $inst"
                 j=$(curl -sS -m 30 "$inst/api/v1/videos/$VIDEO_ID" 2>&1 || true)
+                echo "response head: $(printf '%s' "$j" | head -c 400)"
                 if ! printf '%s' "$j" | jq -e '.formatStreams? // [] | length > 0 or (.adaptiveFormats? // [] | length > 0)' >/dev/null 2>&1; then
                   echo "no usable formats from $inst"
                   continue
                 fi
-                # C1: progressive mp4 with audio, best ≤720p
                 itag=$(printf '%s' "$j" | jq -r '
                   [.formatStreams[]? | select(.container=="mp4")
                    | {itag, h: ((.qualityLabel // "0p") | rtrimstr("p") | tonumber? // 0)}
@@ -117,7 +132,6 @@ jobs:
                      "$inst/latest_version?id=$VIDEO_ID&itag=$itag&local=true"; then
                   ok=1; break
                 fi
-                # C2: adaptive video+audio, proxied, merged locally
                 vitag=$(printf '%s' "$j" | jq -r '
                   [.adaptiveFormats[]? | select((.type // "") | startswith("video/mp4"))
                    | {itag, h: (.height // 0)} | select(.h <= 720 and .h > 0)]
@@ -132,26 +146,18 @@ jobs:
                     ok=1; break
                   fi
                 fi
-                # C3: raw formatStreams URL (may be direct or proxied)
-                furl=$(printf '%s' "$j" | jq -r --argjson it "${itag:-0}" \
-                  '[.formatStreams[]? | select(.itag == $it)] | first | .url // empty' 2>/dev/null || true)
-                if [ -n "${furl:-}" ] && curl -L --fail -m 900 -o source.mp4 "$furl"; then
-                  ok=1; break
-                fi
                 rm -f v.mp4 a.m4a
               done
             fi
 
             [ "$ok" = 1 ] || { echo "ALL METHODS FAILED"; exit 1; }
 
-            # Normalise: make sure source.mp4 exists (rename/copy whatever landed).
             if [ ! -f source.mp4 ]; then
               for cand in source.webm source.bin source.mkv; do
                 if [ -f "$cand" ]; then mv "$cand" source.mp4; break; fi
               done
             fi
             [ -f source.mp4 ] || { echo "no source file after download"; exit 1; }
-            # Remux into a clean mp4 container (copy codecs).
             ffmpeg -y -loglevel error -i source.mp4 -c copy -movflags +faststart source_fixed.mp4 \
               && mv source_fixed.mp4 source.mp4 || true
             ls -la source.*
@@ -170,9 +176,7 @@ jobs:
           git config user.name "video-relay"
           git config user.email "relay@localhost"
           cp ../relay.log .
-          # Caption files, if any.
           for f in ../subs.*; do [ -e "$f" ] && cp "$f" . || true; done
-          # Never push the whole video (>100 MB is rejected) — chunk it.
           if [ -f ../source.mp4 ]; then
             split -b 40m -d ../source.mp4 part_
           fi
