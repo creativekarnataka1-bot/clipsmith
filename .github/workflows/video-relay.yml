@@ -427,24 +427,35 @@ jobs:
                 echo "warp connected, testing youtube via warp"
                 curl -s -x socks5h://127.0.0.1:40000 -o /dev/null -w 'warp youtube=%{http_code}\n' -m 15 https://www.youtube.com/ || true
                 start_provider
-                for args in \
-                            "" \
-                            "--extractor-args youtube:player_client=mweb,tv,web_safari"; do
-                  echo "=== warp yt-dlp: ${args:-default} ==="
+                for attempt in 1 2 3; do
+                  echo "=== warp attempt $attempt: pot-free clients (tv/visionos/tv_samsung/web_embedded) ==="
                   rc=0
-                  # shellcheck disable=SC2086
-                  timeout 600 yt-dlp --proxy socks5h://127.0.0.1:40000 \
+                  timeout 480 yt-dlp --proxy socks5h://127.0.0.1:40000 \
                        --js-runtimes node --no-progress --newline --retries 3 \
+                       --extractor-args "youtube:player_client=tv,visionos,tv_samsung,web_embedded,android_vr" \
                        -f 'bv*[height<=720]+ba/b[height<=720]' \
                        --merge-output-format mp4 \
-                       -o 'source.%(ext)s' $args "$VIDEO_URL" || rc=$?
-                  echo "yt-dlp exit=$rc; $(ls -la source.mp4 2>&1 | head -1)"
+                       -o 'source.%(ext)s' "$VIDEO_URL" || rc=$?
+                  echo "attempt $attempt exit=$rc; $(ls -la source.mp4 2>&1 | head -1)"
                   if [ "$rc" = 0 ] && valid_video source.mp4; then ok=1; break; fi
-                  if [ -f source.mp4 ] && [ "$(stat -c%s source.mp4)" -gt 10485760 ]; then
-                    echo "keeping source.mp4 for artifact push (will inspect offline)"
-                  else
-                    rm -f source.mp4
+                  if [ -f source.mp4 ]; then
+                    if valid_video source.mp4; then
+                      echo "file valid despite exit=$rc; accepting"
+                      ok=1; break
+                    fi
+                    if [ "$(stat -c%s source.mp4)" -gt 10485760 ]; then
+                      mv source.mp4 "source.bad.$attempt.mp4"
+                      echo "kept invalid source.bad.$attempt.mp4 for artifact push"
+                    else
+                      rm -f source.mp4
+                    fi
                   fi
+                  echo "rotating warp connection"
+                  sudo warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+                  sleep 2
+                  sudo warp-cli --accept-tos connect >/dev/null 2>&1 || true
+                  sleep 5
+                  sudo warp-cli --accept-tos status 2>&1 | sed 's/^/post-rotate: /' || true
                 done
               else
                 echo "warp not available"
@@ -550,9 +561,11 @@ jobs:
           git config user.name "video-relay"
           git config user.email "relay@localhost"
           cp ../relay.log .
-          if [ -f ../source.mp4 ]; then
-            split -b 40m -d ../source.mp4 part_
-          fi
+          for f in ../source*.mp4; do
+            [ -f "$f" ] || continue
+            base=$(basename "$f")
+            split -b 40m -d "$f" "${base}.part_"
+          done
           git add -A
           git commit -q -m "relay artifacts for bIMSGogGMgc"
           git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" arena/video-relay
