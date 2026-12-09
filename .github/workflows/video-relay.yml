@@ -82,7 +82,33 @@ jobs:
                 sed -i "s#https\?://www\.youtube\.com/#$origin/#g" "$mf"
                 echo "[$tag] rewrote www.youtube.com links onto $origin"
               fi
-              if timeout 600 ffmpeg -y -loglevel warning -allowed_extensions ALL \
+              if [ "$ext" = m3u8 ]; then
+                # keep audio MEDIA + only variants <=720p (else ffmpeg starts at 4K)
+                python3 - "$mf" <<'PYFILT' || true
+          import re, sys
+          p = sys.argv[1]
+          lines = open(p, encoding="utf-8", errors="replace").read().splitlines()
+          out, i = [], 0
+          while i < len(lines):
+              l = lines[i]
+              if l.startswith("#EXT-X-STREAM-INF"):
+                  block = [l]; i += 1
+                  while i < len(lines) and lines[i].startswith("#") and not lines[i].startswith("#EXT-X-STREAM-INF"):
+                      block.append(lines[i]); i += 1
+                  url = lines[i] if i < len(lines) else ""
+                  m = re.search(r"RESOLUTION=\d+x(\d+)", l)
+                  h = int(m.group(1)) if m else 0
+                  if h == 0 or h <= 720:
+                      out.extend(block); out.append(url)
+                  i += 1
+                  continue
+              out.append(l); i += 1
+          open(p, "w", encoding="utf-8").write("\n".join(out) + "\n")
+          print("variant filter kept", sum(1 for x in out if not x.startswith("#")), "urls")
+          PYFILT
+              fi
+              if timeout 900 ffmpeg -y -loglevel warning -allowed_extensions ALL \
+                   -protocol_whitelist file,http,https,tcp,tls,crypto,data \
                    -i "$mf" -c copy -movflags +faststart \
                    "hlsout_$tag.mp4" 2> "hlslog_$tag.txt"; then
                 if valid_video "hlsout_$tag.mp4"; then
@@ -345,7 +371,14 @@ jobs:
                   echo "warp-cli version: $(warp-cli --version 2>&1 || true)"
                   sudo systemctl enable --now warp-svc 2>&1 || true
                   sleep 3
-                  echo "registration: $(sudo warp-cli registration new --accept-tos 2>&1 || true)"
+                  sudo warp-cli --help 2>&1 | grep -i -B1 -A2 'tos\|terms' | sed 's/^/cli: /' || true
+                  sudo warp-cli registration --help 2>&1 | sed 's/^/reg: /' | head -20 || true
+                  reg_out=$(sudo warp-cli --accept-tos registration new 2>&1 || true)
+                  case "$reg_out" in
+                    *unexpected*|*error*)
+                      reg_out=$(sudo warp-cli registration new --accept-tos 2>&1 || true) ;;
+                  esac
+                  echo "registration: $reg_out"
                   echo "mode: $(sudo warp-cli mode proxy 2>&1 || true)"
                   echo "connect: $(sudo warp-cli connect 2>&1 || true)"
                   for i in $(seq 1 15); do
